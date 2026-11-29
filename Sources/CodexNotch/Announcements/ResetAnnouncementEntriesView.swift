@@ -27,7 +27,7 @@ struct ResetAnnouncementEntriesView: View {
     static let maximumHeight: CGFloat = 284
 
     static func deliveryFooterHeight(origin: ResetDeliveryOrigin?) -> CGFloat {
-        origin == .manualConfirmation || origin == .manualTimerRestart ? 16 : deliveryHeight
+        16
     }
 
     // Retained for callers that only query card-stack heights by count.
@@ -54,8 +54,9 @@ struct ResetAnnouncementEntriesView: View {
                        hasError: Bool = false,
                        deliveryOrigin: ResetDeliveryOrigin? = nil,
                        emptyCardHeight: CGFloat = ResetAnnouncementEntryView.emptyHeight) -> CGFloat {
+        // Unconfirmed account recovery hints are intentionally omitted from the home panel.
+        _ = hasUnconfirmed
         let footer = (hasDelivery ? deliveryFooterHeight(origin: deliveryOrigin) : 16) + sectionSpacing
-            + (hasUnconfirmed ? deliveryHeight + sectionSpacing : 0)
         guard timedCount > 0 || hasUndated else {
             return emptyCardHeight + footer
         }
@@ -70,13 +71,12 @@ struct ResetAnnouncementEntriesView: View {
     private var hasError: Bool { errorText != nil }
     private var height: CGFloat {
         Self.height(timedCount: announcements.count, hasUndated: !undatedAnnouncements.isEmpty,
-                    hasDelivery: secondsSinceLastDelivery != nil, hasUnconfirmed: unconfirmedRecovery != nil,
+                    hasDelivery: secondsSinceLastDelivery != nil, hasUnconfirmed: false,
                     hasError: hasError,
                     deliveryOrigin: latestDeliveryOrigin, emptyCardHeight: emptyCardHeight)
     }
     private var footerHeight: CGFloat {
         (secondsSinceLastDelivery != nil ? Self.deliveryFooterHeight(origin: latestDeliveryOrigin) : 16) + Self.sectionSpacing
-            + (unconfirmedRecovery != nil ? Self.deliveryHeight + Self.sectionSpacing : 0)
     }
     private var emptyCardHeight: CGFloat {
         ResetAnnouncementEntryView.emptyCardHeight(didResetToday: didResetToday,
@@ -102,26 +102,17 @@ struct ResetAnnouncementEntriesView: View {
             }
             .frame(height: height - footerHeight)
             if let seconds = secondsSinceLastDelivery {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(Self.deliveryAgeHeading(origin: latestDeliveryOrigin, language: language)
-                             + ResetTopPresentation.elapsedText(seconds: seconds, language: language))
-                            .font(.system(size: 10.5, weight: .semibold, design: .rounded))
-                            .monospacedDigit()
-                            .foregroundStyle(Color.mint)
-                            .lineLimit(1)
-                            .layoutPriority(1)
-                        restartTimerButton
-                        Spacer(minLength: 0)
-                    }
-                    let footnote = Self.deliveryFootnote(origin: latestDeliveryOrigin, language: language)
-                    if !footnote.isEmpty {
-                        Text(footnote)
-                            .font(.system(size: 9))
-                            .foregroundStyle(Color.white.opacity(0.6))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                    }
+                HStack(spacing: 6) {
+                    Text(Self.deliveryAgeHeading(origin: latestDeliveryOrigin, language: language)
+                         + ResetTopPresentation.elapsedText(seconds: seconds, language: language))
+                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(Color.mint)
+                        .lineLimit(1)
+                        .layoutPriority(1)
+                        .help(Self.deliveryProvenanceHelp(origin: latestDeliveryOrigin, language: language))
+                    restartTimerButton
+                    Spacer(minLength: 0)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 4)
@@ -136,22 +127,6 @@ struct ResetAnnouncementEntriesView: View {
                 }
                 .padding(.horizontal, 4)
                 .frame(height: 16)
-            }
-            if let recovery = unconfirmedRecovery {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(Self.unconfirmedHeading(language: language))
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(Color.orange)
-                    Text(language.localized(chinese: "确认原因后更新重置计时", english: "Reset timer updates when the cause is confirmed"))
-                        .font(.system(size: 9))
-                        .foregroundStyle(Color.white.opacity(0.6))
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 4)
-                .frame(height: Self.deliveryHeight)
-                .accessibilityElement(children: .combine)
-                .help(language.localized(chinese: "首次检测：", english: "First detected: ")
-                      + ResetAnnouncementDisplay.beijingTimestamp(recovery.detectedAt) + " (UTC+8)")
             }
         }
         .frame(height: height)
@@ -186,7 +161,13 @@ struct ResetAnnouncementEntriesView: View {
         return language.localized(chinese: "距上次重置已过 ", english: "Since last reset: ")
     }
 
+    /// The compact home panel omits the gray provenance footnote line under the
+    /// elapsed reset timer for every origin; provenance remains available via hover help.
     static func deliveryFootnote(origin: ResetDeliveryOrigin?, language: AppLanguage) -> String {
+        ""
+    }
+
+    static func deliveryProvenanceHelp(origin: ResetDeliveryOrigin?, language: AppLanguage) -> String {
         if origin == .manualConfirmation || origin == .manualTimerRestart {
             return ""
         }
