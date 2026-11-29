@@ -2394,7 +2394,11 @@ contracts:
       active preview cards. Provide reversible manual preview dismissal (manualDismissedAt)
       that hides only the selected original post and aliases from the home card and pending
       filter after atomic persistence, without modifying elapsed reset timers, account quota,
-      or official completion evidence.
+      or official completion evidence. Omit the gray provenance footnote line beneath the home
+      elapsed reset timer across all origins, keeping the footer at a compact single 16pt row
+      while exposing provenance via hover help and origin-specific headings. Omit unconfirmed
+      account quota recovery hints from the home panel without reserving vertical space, while
+      retaining background recovery tracking and confirmed recovery clocks.
     rationale: Users treat this tool as a live preview status board rather than an inbox; unread flags conflicted visually with persistent orange pending cards, while an elapsed-since-post timer lets users judge undated rollout timing directly.
     source: user-request
     owner: local-customization
