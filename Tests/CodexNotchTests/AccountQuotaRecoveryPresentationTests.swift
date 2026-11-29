@@ -43,10 +43,16 @@ final class AccountQuotaRecoveryPresentationTests: XCTestCase {
                 origin: result.latestDeliveryOrigin, language: .chinese), "暂无最新重置预告")
         }
         XCTAssertTrue(ResetAnnouncementEntriesView.deliveryFootnote(origin: .accountRecovery(.manualCredit),
-            language: .chinese).contains("兑换完成时间"))
+            language: .chinese).isEmpty)
         XCTAssertTrue(ResetAnnouncementEntriesView.deliveryFootnote(origin: .accountRecovery(.weekly),
-            language: .chinese).contains("正常周重置"))
+            language: .chinese).isEmpty)
         XCTAssertTrue(ResetAnnouncementEntriesView.deliveryFootnote(origin: .accountRecovery(.officialTemporary),
+            language: .chinese).isEmpty)
+        XCTAssertTrue(ResetAnnouncementEntriesView.deliveryProvenanceHelp(origin: .accountRecovery(.manualCredit),
+            language: .chinese).contains("兑换完成时间"))
+        XCTAssertTrue(ResetAnnouncementEntriesView.deliveryProvenanceHelp(origin: .accountRecovery(.weekly),
+            language: .chinese).contains("正常周重置"))
+        XCTAssertTrue(ResetAnnouncementEntriesView.deliveryProvenanceHelp(origin: .accountRecovery(.officialTemporary),
             language: .chinese).contains("首次检测时间"))
     }
 
@@ -81,8 +87,12 @@ final class AccountQuotaRecoveryPresentationTests: XCTestCase {
         XCTAssertEqual(result.unconfirmedAccountRecovery, unknown)
         XCTAssertEqual(ResetAnnouncementEntriesView.unconfirmedHeading(language: .chinese),
                        "本账户额度已恢复 · 方式待确认")
-        XCTAssertEqual(ResetAnnouncementEntriesView.height(for: result), 120)
-        XCTAssertEqual(ResetAnnouncementEntriesView.height(timedCount: 2, hasUndated: true,
+        XCTAssertEqual(ResetAnnouncementEntriesView.height(for: result), 70)
+        XCTAssertEqual(ResetAnnouncementEntriesView.height(timedCount: 0, hasUndated: false,
+            hasDelivery: true, hasUnconfirmed: true),
+            ResetAnnouncementEntriesView.height(timedCount: 0, hasUndated: false,
+            hasDelivery: true, hasUnconfirmed: false))
+        XCTAssertEqual(ResetAnnouncementEntriesView.height(timedCount: 3, hasUndated: true,
             hasDelivery: true, hasUnconfirmed: true), ResetAnnouncementEntriesView.maximumHeight)
     }
 
