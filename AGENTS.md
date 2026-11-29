@@ -1,6 +1,6 @@
 # Codex 重置提醒 · 公开源码
 
-CodexNotch 是 SwiftUI 和 AppKit 编写的 macOS 14+ 辅助应用。公开版本支持 Apple Silicon。产品版本和构建号见 `Resources/Info.plist`，用户指南见 [中文 README](README.zh-CN.md)，本版改动见 [v0.2.18 发布说明](docs/releases/v0.2.18.md)。
+CodexNotch 是 SwiftUI 和 AppKit 编写的 macOS 14+ 辅助应用。公开版本支持 Apple Silicon。产品版本和构建号见 `Resources/Info.plist`，用户指南见 [中文 README](README.zh-CN.md)，本版改动见 [v0.2.20 发布说明](docs/releases/v0.2.20.md)。
 
 ## 源码与验证
 

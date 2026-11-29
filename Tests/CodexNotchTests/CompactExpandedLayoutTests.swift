@@ -4,12 +4,12 @@ import XCTest
 
 @MainActor
 final class CompactExpandedLayoutTests: XCTestCase {
-    func testEmptyManualHomeUsesOneLineAndDoesNotReserveLegacyBlankCanvas() async {
+    func testEmptyHomeElapsedFooterUsesSingleCompactLineWithoutLegacyBlankCanvas() async {
         let manual = ResetAnnouncementEntriesView.height(timedCount: 0, hasUndated: false,
             hasDelivery: true, deliveryOrigin: .manualConfirmation)
         let official = ResetAnnouncementEntriesView.height(timedCount: 0, hasUndated: false,
             hasDelivery: true, deliveryOrigin: .publicAnnouncement)
-        XCTAssertLessThan(manual, official)
+        XCTAssertEqual(manual, official)
         let panel = layout(contentHeight: NotchExpandedLayout.quotaContentHeight + manual + 8)
         XCTAssertLessThanOrEqual(panel.quotaExpandedFrame.height, 270)
         XCTAssertEqual(panel.quotaExpandedFrame.width, 420)
@@ -17,6 +17,8 @@ final class CompactExpandedLayoutTests: XCTestCase {
         XCTAssertEqual(ResetAnnouncementEntriesView.deliveryAgeHeading(origin: .manualConfirmation,
             language: .chinese), "距上次重置已过 ")
         XCTAssertTrue(ResetAnnouncementEntriesView.deliveryFootnote(origin: .manualConfirmation,
+            language: .chinese).isEmpty)
+        XCTAssertTrue(ResetAnnouncementEntriesView.deliveryFootnote(origin: .publicAnnouncement,
             language: .chinese).isEmpty)
     }
 

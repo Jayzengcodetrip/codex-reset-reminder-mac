@@ -226,12 +226,22 @@ enum ResetSelfCheck {
                   "Compact active dated card must keep its single-timer height")
         try check(ResetAnnouncementEntriesView.height(for: 2) == 152 && ResetAnnouncementEntriesView.height(for: 5) == 152,
                   "Count-based helper keeps bounded two-card display height")
-        try check(ResetAnnouncementEntriesView.height(timedCount: 0, hasUndated: true, hasDelivery: true) == 136,
-                  "Undated previews share a compact summary with an independent delivery clock")
-        try check(ResetAnnouncementEntriesView.height(timedCount: 0, hasUndated: true, hasDelivery: true, hasError: true) == 152,
+        try check(ResetAnnouncementEntriesView.height(timedCount: 0, hasUndated: true, hasDelivery: true) == 122,
+                  "Undated previews share a compact summary with a single-line delivery clock")
+        try check(ResetAnnouncementEntriesView.height(timedCount: 0, hasUndated: true, hasDelivery: true, hasError: true) == 138,
                   "Active preview card reserves one error row only when a feed error is present")
         try check(ResetAnnouncementEntriesView.height(timedCount: 5, hasUndated: true, hasDelivery: true) == 284,
                   "Mixed announcement content must stay bounded above weekly quota and credits")
+        for origin in [nil, ResetDeliveryOrigin.publicAnnouncement, .accountReceipt, .manualConfirmation,
+                       .manualTimerRestart, .accountRecovery(.manualCredit), .accountRecovery(.weekly),
+                       .accountRecovery(.officialTemporary)] as [ResetDeliveryOrigin?] {
+            try check(ResetAnnouncementEntriesView.deliveryFootnote(origin: origin, language: .chinese).isEmpty
+                      && ResetAnnouncementEntriesView.deliveryFooterHeight(origin: origin) == 16,
+                      "Home elapsed footer must omit gray provenance footnote and stay 16pt")
+        }
+        try check(ResetAnnouncementEntriesView.height(timedCount: 0, hasUndated: false, hasDelivery: true, hasUnconfirmed: true)
+                  == ResetAnnouncementEntriesView.height(timedCount: 0, hasUndated: false, hasDelivery: true, hasUnconfirmed: false),
+                  "Omitted unconfirmed account recovery hint must reserve zero extra home height")
         let pendingStore = CheckStore()
         var pendingPosts = [advance]
         var pendingNotifications = 0
