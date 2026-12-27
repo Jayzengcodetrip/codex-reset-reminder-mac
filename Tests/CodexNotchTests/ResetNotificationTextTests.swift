@@ -1,4 +1,5 @@
 import Foundation
+import UserNotifications
 import XCTest
 @testable import CodexNotch
 
@@ -8,6 +9,91 @@ final class ResetNotificationTextTests: XCTestCase {
         ResetAnnouncement(id: id, title: title, summary: summary, sourceURL: nil,
             announcedAt: now.addingTimeInterval(-60), scheduledFor: scheduledFor,
             kind: "regular", scope: "unspecified", status: status)
+    }
+
+    private func away(_ post: ResetAnnouncement) -> ResetRecord {
+        ResetRecord(id: post.id, announcement: post, isUnread: false, occurredWhileAway: true)
+    }
+
+    func testEmptyCatchUpIsSilentAndSingleUndatedPreviewHasNoDeadline() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertNil(ResetNotificationText.catchUpSummary(from: [], now: now))
+        let summary = try XCTUnwrap(ResetNotificationText.catchUpSummary(
+            from: [away(post(status: "watch", now: now))], now: now
+        ))
+        XCTAssertEqual(summary.title, "你离开期间有 1 条重置动态")
+        XCTAssertTrue(summary.body.contains("重置预告"))
+        XCTAssertTrue(summary.body.contains("时间待公布"))
+        XCTAssertFalse(summary.body.contains("还剩"))
+    }
+
+    func testCatchUpCombinesAllKindsAndShowsOnlyNearestActiveCountdown() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let records = [
+            post("finished", scheduledFor: now.addingTimeInterval(60), status: " COMPLETED \n", now: now),
+            post("cancelled", scheduledFor: now.addingTimeInterval(120), status: "canceled", now: now),
+            post("starting", status: "rolling_out", now: now),
+            post("later", scheduledFor: now.addingTimeInterval(7_200), now: now),
+            post("near", scheduledFor: now.addingTimeInterval(5_400), now: now)
+        ].map(away)
+        let summary = try XCTUnwrap(ResetNotificationText.catchUpSummary(from: records, now: now))
+        XCTAssertEqual(summary.title, "你离开期间有 5 条重置动态")
+        for category in ["重置预告 2 条", "完成公告 1 条", "发放公告 1 条", "取消公告 1 条"] {
+            XCTAssertTrue(summary.body.contains(category))
+        }
+        XCTAssertTrue(summary.body.contains("还剩 1小时30分0秒"))
+        XCTAssertEqual(summary.body.components(separatedBy: "还剩").count, 2)
+        XCTAssertFalse(summary.body.contains("到账"))
+    }
+
+    func testCatchUpDoesNotBorrowUnrelatedOrResolvedCountdown() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let resolved = post("resolved", scheduledFor: now.addingTimeInterval(60), now: now)
+        let other = post("other", scheduledFor: now.addingTimeInterval(120), now: now)
+        let completed = post("done", status: "confirmed", now: now)
+        let summary = try XCTUnwrap(ResetNotificationText.catchUpSummary(
+            from: [away(resolved), away(completed)], now: now, pending: [other]
+        ))
+        XCTAssertTrue(summary.body.contains("完成公告"))
+        XCTAssertFalse(summary.body.contains("还剩"))
+        XCTAssertFalse(summary.body.contains("重置预告"))
+    }
+
+    func testCatchUpLabelsDateEstimateAndDoesNotInferDeliveryAfterItPasses() throws {
+        let scheduled = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-09-23T06:59:00Z"))
+        let record = away(post(title: "周二预告", scheduledFor: scheduled, now: scheduled))
+        let current = try XCTUnwrap(ResetNotificationText.catchUpSummary(
+            from: [record], now: scheduled.addingTimeInterval(-30)
+        ))
+        XCTAssertTrue(current.body.contains("预告日内还剩 0小时1分30秒"))
+        XCTAssertTrue(current.body.contains("日期估算"))
+        let past = try XCTUnwrap(ResetNotificationText.catchUpSummary(
+            from: [record], now: scheduled.addingTimeInterval(60)
+        ))
+        XCTAssertFalse(past.body.contains("还剩"))
+        XCTAssertFalse(past.body.contains("完成"))
+    }
+
+    func testNotificationRequestsUseSameThreadAndOnlyCurrentTestCanConfirmDelivery() throws {
+        let live = ResetNotificationRequest.make(title: "重置公告", body: "公开测试")
+        let previous = ResetNotificationRequest.make(title: "测试", body: "公开测试", testToken: "old")
+        let current = ResetNotificationRequest.make(title: "测试", body: "公开测试", testToken: "new")
+        XCTAssertNil(live.trigger)
+        XCTAssertNotEqual(live.identifier, current.identifier)
+        XCTAssertNotEqual(previous.identifier, current.identifier)
+        XCTAssertTrue(ResetNotificationRequest.isTestID("reset-reminder-test"))
+        XCTAssertTrue(ResetNotificationRequest.isTestID(current.identifier))
+        XCTAssertFalse(ResetNotificationRequest.isTestID(live.identifier))
+        let trigger = try XCTUnwrap(current.trigger as? UNTimeIntervalNotificationTrigger)
+        XCTAssertEqual(trigger.timeInterval, 2)
+        XCTAssertFalse(trigger.repeats)
+        XCTAssertEqual(live.content.threadIdentifier, "nextreset-announcements")
+        XCTAssertEqual(current.content.threadIdentifier, live.content.threadIdentifier)
+        XCTAssertNotNil(live.content.sound)
+        XCTAssertNotNil(current.content.sound)
+        XCTAssertFalse(ResetNotificationRequest.matchesTest(live, token: "new"))
+        XCTAssertFalse(ResetNotificationRequest.matchesTest(previous, token: "new"))
+        XCTAssertTrue(ResetNotificationRequest.matchesTest(current, token: "new"))
     }
 
     func testUnknownScheduleNeverInventsCountdown() {

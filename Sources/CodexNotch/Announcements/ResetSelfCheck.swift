@@ -287,17 +287,136 @@ enum ResetSelfCheck {
         try check(cachedModel.resetTopPresentation.secondsSinceLastDelivery == 5,
                   "Cached top presentation must invalidate when model clock advances")
         checks += try await ResetReadStateSelfCheck.run()
+        checks += try await checkNotificationDelivery(now: now)
         return checks + (try ResetTopCycleSelfCheck.run()) + (try ResetAnnouncementSummary.runSelfChecks()) + (try ResetCheckPresentation.runSelfChecks())
             + (try ResetPendingAnnouncements.runSelfChecks())
     }
 
     @MainActor private static func refresh(_ monitor: ResetMonitor) async throws {
         monitor.refresh()
+        try await finish(monitor)
+    }
+
+    @MainActor private static func finish(_ monitor: ResetMonitor) async throws {
         for _ in 0..<200 {
             if !monitor.isChecking { return }
             try await Task.sleep(nanoseconds: 1_000_000)
         }
         throw CheckError(message: "Local fixture refresh timed out")
+    }
+
+    /// Exercise the production polling, atomic queue and request builders without
+    /// starting the workspace observers or submitting anything to macOS.
+    @MainActor private static func checkNotificationDelivery(now: Date) async throws -> Int {
+        var checks = 0
+        func check(_ condition: Bool, _ message: String) throws {
+            guard condition else { throw CheckError(message: message) }
+            checks += 1
+        }
+        func preview(_ id: String) -> ResetAnnouncement {
+            ResetAnnouncement(id: id, title: "预告", summary: "模拟预告", sourceURL: nil,
+                announcedAt: now, scheduledFor: now.addingTimeInterval(5400),
+                kind: "regular", scope: "unspecified", status: "scheduled")
+        }
+        var posts = [preview("old")]
+        var offline = false
+        let store = CheckStore()
+        func makeMonitor() -> ResetMonitor {
+            ResetMonitor(store: store, fetchSnapshot: {
+                if offline { throw URLError(.notConnectedToInternet) }
+                return NextResetSnapshot(announcements: posts, sourceCheckedAt: now, sourceIsFresh: true)
+            }, now: { now }, idleSeconds: { 600 }, minimumRefreshInterval: 0)
+        }
+        let monitor = makeMonitor()
+        var live: [[String]] = []
+        var summaries: [[ResetRecord]] = []
+        monitor.onNotify = { live.append($0.map(\.id)) }
+        monitor.onCatchUpNotify = { summaries.append($0) }
+        try await refresh(monitor)
+        try check(live.isEmpty && summaries.isEmpty, "Do not replay pending baseline records")
+        posts.append(preview("idle"))
+        try await refresh(monitor)
+        try await refresh(monitor)
+        try check(live == [["idle"]] && summaries.isEmpty, "An unlocked idle Mac must notify exactly once")
+
+        monitor.setAway(.lock, true)
+        posts.append(preview("revision"))
+        try await refresh(monitor)
+        monitor.setAway(.sleep, true)
+        monitor.setAway(.sleep, false)
+        posts[2].status = "completed"
+        try await refresh(monitor)
+        try check(store.ledger?.deferredNotificationIDs == ["revision"] && summaries.isEmpty && live.count == 1,
+                  "A power wake alone must not drain a locked screen's queue")
+        posts.append(preview("new"))
+        store.failSave = true
+        monitor.setAway(.lock, false)
+        try await finish(monitor)
+        try check(monitor.errorMessage != nil && summaries.isEmpty && store.ledger?.deferredNotificationIDs == ["revision"],
+                  "Failed wake persistence must not consume or deliver the queue")
+        store.failSave = false
+        try await refresh(monitor)
+        try check(summaries.count == 1 && summaries[0].count == 2 && store.ledger?.deferredNotificationIDs == nil,
+                  "Queued and newly discovered changes must form one committed wake batch")
+        let text = ResetNotificationText.catchUpSummary(from: summaries[0], now: now, pending: monitor.pendingAnnouncements)
+        try check(text?.title == "你离开期间有 2 条重置动态" && text?.body.contains("完成公告 1 条") == true
+                  && text?.body.contains("还剩 1小时30分0秒") == true, "The summary must reflect the latest revision and live deadline")
+        monitor.setAway(.lock, false)
+        posts[3].sourceURL = URL(string: "https://example.com/post")
+        try await refresh(monitor)
+        try check(summaries.count == 1 && live.count == 1, "An extra unlock or source link must not replay alerts")
+        monitor.setAway(.sleep, true)
+        offline = true
+        monitor.setAway(.sleep, false)
+        try await finish(monitor)
+        try check(monitor.errorMessage != nil && summaries.count == 1, "A failed wake fetch must stay pending")
+        offline = false
+        posts.append(preview("wake-only"))
+        try await refresh(monitor)
+        try check(summaries.count == 2 && summaries.last?.map(\.id) == ["wake-only"],
+                  "A post first seen after sleep must notify once upon recovery")
+        monitor.setAway(.session, true)
+        posts.append(preview("queued"))
+        try await refresh(monitor)
+        monitor.stop()
+        store.ledger = try JSONDecoder().decode(ResetLedger.self, from: JSONEncoder().encode(store.ledger))
+        for _ in 0..<2 {
+            let restarted = makeMonitor()
+            restarted.onNotify = { live.append($0.map(\.id)) }
+            restarted.onCatchUpNotify = { summaries.append($0) }
+            try await refresh(restarted)
+            restarted.stop()
+        }
+        try check(summaries.count == 3 && summaries.last?.map(\.id) == ["queued"] && live == [["idle"]],
+                  "Restart may only drain a saved queue once, never old away flags")
+
+        // The unlock arrives after a poll begins and before its answer. Both
+        // that answer and the new post on the ensuing poll belong in one alert.
+        var poll = 0
+        var raced: [[String]] = []
+        let race = ResetMonitor(store: store, fetchSnapshot: {
+            poll += 1
+            return NextResetSnapshot(announcements: [preview(poll == 1 ? "during" : "after")],
+                                     sourceCheckedAt: now, sourceIsFresh: true)
+        }, now: { now }, idleSeconds: { 0 }, minimumRefreshInterval: 0)
+        race.onNotify = { live.append($0.map(\.id)) }
+        race.onCatchUpNotify = { raced.append($0.map(\.id).sorted()) }
+        race.setAway(.lock, true)
+        race.refresh()
+        race.setAway(.lock, false)
+        try await finish(race)
+        try check(poll == 2 && raced == [["after", "during"]] && live == [["idle"]],
+                  "An in-flight check must not split the wake summary")
+        race.stop()
+        let request = ResetNotificationRequest.make(title: "测试", body: "测试", testToken: "current")
+        let old = ResetNotificationRequest.make(title: "测试", body: "测试", testToken: "old")
+        let real = ResetNotificationRequest.make(title: "预告", body: "公开预告")
+        try check(old.identifier != request.identifier && ResetNotificationRequest.isTestID(old.identifier)
+                  && ResetNotificationRequest.isTestID("reset-reminder-test") && !ResetNotificationRequest.isTestID(real.identifier),
+                  "Repeated tests need distinct banner IDs and cleanup must exclude real notices")
+        try check(ResetNotificationRequest.matchesTest(request, token: "current")
+                  && !ResetNotificationRequest.matchesTest(request, token: "old"), "Test delivery must use the current receipt")
+        return checks
     }
 
     private struct CheckError: Error, LocalizedError {

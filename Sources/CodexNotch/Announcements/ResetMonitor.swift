@@ -20,6 +20,7 @@ final class ResetMonitor: ObservableObject {
     var awayUnreadCount: Int { records.filter { $0.isUnread && $0.occurredWhileAway }.count }
     var onChange: (() -> Void)?
     var onNotify: (([ResetRecord]) -> Void)?
+    var onCatchUpNotify: (([ResetRecord]) -> Void)?
 
     private let fetchSnapshot: () async throws -> NextResetSnapshot
     private let store: ResetLedgerStoring
@@ -35,7 +36,13 @@ final class ResetMonitor: ObservableObject {
     private var pathMonitor: NWPathMonitor?
     private var observers: [(NotificationCenter, NSObjectProtocol)] = []
     private var pendingCatchUp = true
-    private var isAway = false
+    // A power wake can precede the screen unlock. Neither event by itself
+    // makes a locked, sleeping or inactive session ready for a banner.
+    enum AwayReason: Hashable { case sleep, lock, session }
+    private var awayReasons: Set<AwayReason> = []
+    // Only a check started after returning can finish the summary. A response
+    // already in flight at unlock must join the queue, not split the batch.
+    private var wakeAfterGeneration: Int?
     private var lastAttempt: Date?
     private var refreshQueued = false
     private var isStarted = false
@@ -52,9 +59,8 @@ final class ResetMonitor: ObservableObject {
     init(store: ResetLedgerStoring,
          fetchSnapshot: @escaping () async throws -> NextResetSnapshot,
          now: @escaping () -> Date = Date.init,
-         idleSeconds: @escaping () -> TimeInterval = {
-             CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .null)
-         }, minimumRefreshInterval: TimeInterval = 60) {
+         idleSeconds: @escaping () -> TimeInterval = ResetMonitor.inputIdleSeconds,
+         minimumRefreshInterval: TimeInterval = 60) {
         self.store = store
         self.fetchSnapshot = fetchSnapshot
         self.now = now
@@ -68,15 +74,30 @@ final class ResetMonitor: ObservableObject {
         publishLedger()
     }
 
+    nonisolated static func inputIdleSeconds() -> TimeInterval {
+        // kCGAnyInputEventType is the all-bits-set C macro. A null event
+        // measures something entirely different from keyboard/mouse inactivity.
+        guard let anyInput = CGEventType(rawValue: UInt32.max) else { return 0 }
+        return CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyInput)
+    }
+
     func start() {
         guard !isStarted else { return }
         isStarted = true
-        observe(NSWorkspace.shared.notificationCenter, NSWorkspace.willSleepNotification) { $0.becameAway() }
-        observe(NSWorkspace.shared.notificationCenter, NSWorkspace.sessionDidResignActiveNotification) { $0.becameAway() }
-        observe(NSWorkspace.shared.notificationCenter, NSWorkspace.didWakeNotification) { $0.resumed() }
-        observe(NSWorkspace.shared.notificationCenter, NSWorkspace.sessionDidBecomeActiveNotification) { $0.resumed() }
-        observe(DistributedNotificationCenter.default(), Notification.Name("com.apple.screenIsLocked")) { $0.becameAway() }
-        observe(DistributedNotificationCenter.default(), Notification.Name("com.apple.screenIsUnlocked")) { $0.resumed() }
+        let workspace = NSWorkspace.shared.notificationCenter
+        observe(workspace, NSWorkspace.willSleepNotification) { $0.setAway(.sleep, true) }
+        observe(workspace, NSWorkspace.sessionDidResignActiveNotification) { $0.setAway(.session, true) }
+        observe(workspace, NSWorkspace.didWakeNotification) {
+            $0.checkSessionBeforeWake()
+            $0.setAway(.sleep, false)
+        }
+        observe(workspace, NSWorkspace.sessionDidBecomeActiveNotification) {
+            $0.checkSessionBeforeWake()
+            $0.setAway(.session, false)
+        }
+        observe(DistributedNotificationCenter.default(), Notification.Name("com.apple.screenIsLocked")) { $0.setAway(.lock, true) }
+        observe(DistributedNotificationCenter.default(), Notification.Name("com.apple.screenIsUnlocked")) { $0.setAway(.lock, false) }
+        checkSessionBeforeWake()
         let network = NWPathMonitor()
         network.pathUpdateHandler = { [weak self] path in
             Task { @MainActor in
@@ -121,6 +142,8 @@ final class ResetMonitor: ObservableObject {
         for (center, token) in observers { center.removeObserver(token) }
         observers.removeAll()
         pendingCatchUp = true
+        awayReasons.removeAll()
+        wakeAfterGeneration = nil
         refreshQueued = false
     }
 
@@ -142,7 +165,6 @@ final class ResetMonitor: ObservableObject {
         }
         deferredRefresh?.invalidate()
         deferredRefresh = nil
-        if let lastAttempt, checkTime.timeIntervalSince(lastAttempt) > 300 { pendingCatchUp = true }
         lastAttempt = checkTime
         isChecking = true
         onChange?()
@@ -313,9 +335,28 @@ final class ResetMonitor: ObservableObject {
     }
 
     private func accept(_ snapshot: NextResetSnapshot) {
-        let wasAway = pendingCatchUp || isAway || idleSeconds() >= 300
+        // Input idle time is retained solely for schema-one history. Someone
+        // watching a video for five minutes still wants to receive notifications.
+        let unavailable = !awayReasons.isEmpty || wakeAfterGeneration == generation
+        let catchUp = wakeAfterGeneration != nil || ledger.deferredNotificationIDs?.isEmpty == false
+        let wasAway = pendingCatchUp || unavailable || catchUp || idleSeconds() >= 300
         var candidate = ledger
         let changes = candidate.ingest(snapshot, at: now(), occurredWhileAway: wasAway)
+        var summary: [ResetRecord] = []
+        if unavailable || catchUp {
+            let ids = Set(candidate.deferredNotificationIDs ?? []).union(changes.map(\.id))
+            if unavailable {
+                candidate.deferredNotificationIDs = ids.isEmpty ? nil : ids.sorted()
+            } else {
+                // Resolve IDs against the latest saved content, including any
+                // revisions that arrived between locking and unlocking.
+                summary = candidate.records.filter {
+                    ids.contains($0.id) && $0.manualCompletedAt == nil && $0.manualDismissedAt == nil
+                }
+                candidate.deferredNotificationIDs = nil
+            }
+        }
+        let sendLive = !unavailable && !catchUp && !pendingCatchUp && !changes.isEmpty
         let previousPending = ledger.pendingAnnouncements
         let foundNewPreannouncement = candidate.pendingAnnouncements.contains { incoming in
             !previousPending.contains { ResetPendingAnnouncements.sameIdentity($0, incoming) }
@@ -324,11 +365,13 @@ final class ResetMonitor: ObservableObject {
             try store.save(candidate)
             ledger = candidate
             pendingCatchUp = false
+            if !unavailable { wakeAfterGeneration = nil }
             hasNewPreannouncement = foundNewPreannouncement
             // Provider review diagnostics do not make a successfully saved interface check fail.
             errorMessage = nil
             publishLedger()
-            if !wasAway && !changes.isEmpty { onNotify?(changes) }
+            if !summary.isEmpty { onCatchUpNotify?(summary) }
+            if sendLive { onNotify?(changes) }
         } catch {
             pendingCatchUp = true
             sourceIsFresh = false
@@ -354,14 +397,21 @@ final class ResetMonitor: ObservableObject {
         observers.append((center, token))
     }
 
-    private func becameAway() {
-        isAway = true
-        pendingCatchUp = true
+    private func checkSessionBeforeWake() {
+        // Also cover launch during an existing lock and a wake that arrives
+        // before the distributed lock event. Do not infer unlock from a missing key.
+        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return }
+        if session["CGSSessionScreenIsLocked"] as? Bool == true { setAway(.lock, true) }
+        if session[kCGSessionOnConsoleKey as String] as? Bool == false { setAway(.session, true) }
     }
 
-    private func resumed() {
-        isAway = false
-        pendingCatchUp = true
-        refresh()
+    func setAway(_ reason: AwayReason, _ away: Bool) {
+        if away {
+            awayReasons.insert(reason)
+        } else if awayReasons.remove(reason) != nil && awayReasons.isEmpty {
+            // A failed fetch/save leaves both the queue and this request intact.
+            wakeAfterGeneration = generation
+            refresh()
+        }
     }
 }

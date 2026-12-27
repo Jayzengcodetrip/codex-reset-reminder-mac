@@ -9,6 +9,9 @@ struct ResetLedger: Codable, Equatable {
     /// A local elapsed-clock anchor, independent of every announcement's status.
     /// Optional so existing schema-one ledgers continue to decode unchanged.
     var manualTimerRestartedAt: Date? = nil
+    /// Only changes actually observed while the session was unavailable. Older
+    /// schema-one ledgers have no queue, even if legacy unread flags remain set.
+    var deferredNotificationIDs: [String]? = nil
     var records: [ResetRecord] = []
     var versions: [String: [ResetAnnouncement]] = [:]
     var lastSuccessfulCheck: Date?

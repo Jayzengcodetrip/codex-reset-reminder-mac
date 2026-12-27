@@ -2421,6 +2421,39 @@ contracts:
     superseded_by: null
     last_verified_commit: null
 
+  - id: RESET-NOTIFICATION-DELIVERY-001
+    title: Deliver active-session changes and one combined summary after returning
+    status: active
+    statement: >-
+      Replace the silent wake and unlock policy inherited from RESET-ANNOUNCEMENTS-001.
+      An active unlocked session may receive new or materially changed public
+      announcements even without recent input. Record eligible changes during
+      sleep, lock or inactive sessions. Combine them with the first successful
+      post-return check in one notification after atomic save. Use the latest
+      revision of each queued post and include only active countdowns from the batch.
+      Failed checks or writes retain the pending summary. Initial history, old
+      unread flags, unchanged snapshots and supplemental delivery details stay quiet.
+      Clicking opens history. Test requests use the same sender and confirm
+      only the current test token without adding a public record.
+    rationale: People can miss time-limited resets while watching a video or returning to their Mac.
+    source: user-request
+    owner: local-customization
+    risk: medium
+    scope:
+      include: [macos-notifications, sleep, lock, unlock, session-activity, notification-queue]
+      exclude: [account-quota, public-source-fetching, manual-timer, official-evidence]
+    examples:
+      positive: After ten minutes without input, alert once. After sleep, wait for unlock and show a single summary of two new posts.
+      negative: A wake before unlock consumes a notification, or a restart replays old away flags.
+    guards:
+      - Tests/CodexNotchTests/ResetMonitorTests.swift
+      - Tests/CodexNotchTests/ResetNotificationTextTests.swift
+      - Sources/CodexNotch/Announcements/ResetSelfCheck.swift
+      - "manual: verify the installed app's test banner, Notification Center entry and navigation to history"
+    supersedes: []
+    superseded_by: null
+    last_verified_commit: null
+
   - id: NOTCH-MISSION-CONTROL-001
     title: Mission Control temporarily hides the card and its hover surface
     status: active

@@ -38,6 +38,49 @@ enum ResetNotificationText {
         return [terminal, other].compactMap { $0 }
     }
 
+    /// Count public posts, not resets received by the account. Only a preview
+    /// in this batch that is still pending may contribute a countdown.
+    static func catchUpSummary(from records: [ResetRecord], now: Date = .now,
+                               pending: [ResetAnnouncement]? = nil) -> (title: String, body: String)? {
+        guard !records.isEmpty else { return nil }
+        let previews = (pending ?? ResetPendingAnnouncements.pending(from: records)).filter { preview in
+            records.contains { ResetPendingAnnouncements.sameIdentity($0.announcement, preview) }
+        }
+        enum Category: String, CaseIterable {
+            case preview = "重置预告", rollout = "发放公告", completion = "完成公告"
+            case cancellation = "取消公告", other = "其他公告"
+        }
+        var counts: [Category: Int] = [:]
+        for record in records {
+            let post = record.announcement
+            let category: Category
+            switch post.status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "rolling_out": category = .rollout
+            case "completed", "confirmed", "propagated": category = .completion
+            case "cancelled", "canceled": category = .cancellation
+            default:
+                category = previews.contains { ResetPendingAnnouncements.sameIdentity($0, post) } ? .preview : .other
+            }
+            counts[category, default: 0] += 1
+        }
+        var body = Category.allCases.compactMap { category in
+            counts[category].map { "\(category.rawValue) \($0) 条" }
+        }.joined(separator: "、")
+        let timed = previews.compactMap { post -> (post: ResetAnnouncement, deadline: Date)? in
+            guard let deadline = ResetScheduleTiming.phase(for: post, now: now)?.countdownDeadline else { return nil }
+            return (post, deadline)
+        }
+        if let first = timed.min(by: { $0.deadline < $1.deadline })?.post {
+            let countdown = ResetAnnouncementSummary.countdownText(for: first, now: now, language: .chinese)
+            let estimate = ResetScheduleTiming.target(for: first)?.isDateBoundaryEstimate == true
+            body += "\n" + (timed.count > 1 ? "最近一条预告 · " : "") + countdown
+            if estimate { body += "（日期估算）" }
+        } else if !previews.isEmpty && previews.allSatisfy({ $0.scheduledFor == nil }) {
+            body += "\n预告时间待公布"
+        }
+        return ("你离开期间有 \(records.count) 条重置动态", body + "。点击查看详情。")
+    }
+
     static func body(announcement: ResetAnnouncement, now: Date, count: Int) -> String {
         var lines: [String] = []
         let normalizedStatus = announcement.status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
@@ -83,6 +126,33 @@ enum ResetNotificationText {
     }
 }
 
+enum ResetNotificationRequest {
+    private static let testID = "reset-reminder-test"
+
+    static func make(title: String, body: String, testToken: String? = nil) -> UNNotificationRequest {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        content.threadIdentifier = "nextreset-announcements"
+        if let testToken {
+            // Reusing a delivered identifier can silently replace the old
+            // history item instead of presenting the next banner.
+            return UNNotificationRequest(identifier: "\(testID)-\(testToken)", content: content,
+                trigger: UNTimeIntervalNotificationTrigger(timeInterval: 2, repeats: false))
+        }
+        return UNNotificationRequest(identifier: "reset-\(UUID().uuidString)", content: content, trigger: nil)
+    }
+
+    static func matchesTest(_ request: UNNotificationRequest, token: String) -> Bool {
+        request.identifier == "\(testID)-\(token)"
+    }
+
+    static func isTestID(_ identifier: String) -> Bool {
+        identifier == testID || identifier.hasPrefix(testID + "-")
+    }
+}
+
 @MainActor
 final class ResetExperienceCoordinator: NSObject, UNUserNotificationCenterDelegate {
     let monitor: ResetMonitor
@@ -90,6 +160,7 @@ final class ResetExperienceCoordinator: NSObject, UNUserNotificationCenterDelega
     var onStatusChange: ((String, String?, [ResetAnnouncement], [ResetRecord], Date?) -> Void)?
     var onShowSummary: (() -> Void)?
     private let notificationCenter = UNUserNotificationCenter.current()
+    private var latestTestToken: String?
     private var detailWindow: NSWindow?
     private var observers: [NSObjectProtocol] = []
 
@@ -106,6 +177,12 @@ final class ResetExperienceCoordinator: NSObject, UNUserNotificationCenterDelega
         notificationCenter.delegate = self
         monitor.onChange = { [weak self] in self?.publishStatus() }
         monitor.onNotify = { [weak self] records in self?.notify(records) }
+        monitor.onCatchUpNotify = { [weak self] records in
+            guard let self, let summary = ResetNotificationText.catchUpSummary(
+                from: records, pending: self.monitor.pendingAnnouncements
+            ) else { return }
+            self.sendNotification(title: summary.title, body: summary.body)
+        }
         let center = NotificationCenter.default
         observers.append(center.addObserver(
             forName: ResetReminderPreferences.notificationAction, object: nil, queue: .main
@@ -138,7 +215,10 @@ final class ResetExperienceCoordinator: NSObject, UNUserNotificationCenterDelega
         publishStatus()
         monitor.start()
         configureLoginItem()
-        Task { await configureNotifications(sendTest: false) }
+        // Opt-in launch check for testing native banners without a screen-sharing
+        // UI session. An ordinary launch never schedules a test.
+        let testOnLaunch = CommandLine.arguments.contains("--test-reset-notification")
+        Task { await configureNotifications(sendTest: testOnLaunch) }
     }
 
     func stop() {
@@ -215,21 +295,37 @@ final class ResetExperienceCoordinator: NSObject, UNUserNotificationCenterDelega
             from: records, now: now, pending: monitor.pendingAnnouncements
         )
         for announcement in announcements {
-            let content = UNMutableNotificationContent()
+            let title: String
             if ResetAnnouncementSummary.isTerminal(announcement) {
-                content.title = "重置公告已更新"
+                title = "重置公告已更新"
             } else {
-                content.title = records.count == 1 ? "重置预告有更新" : "有 \(records.count) 条重置动态"
+                title = records.count == 1 ? "重置预告有更新" : "有 \(records.count) 条重置动态"
             }
-            content.body = ResetNotificationText.body(announcement: announcement, now: now, count: records.count)
-            content.sound = .default
-            content.threadIdentifier = "nextreset-announcements"
-            // Ledger deduplication precedes this call. OS delivery never clears unread.
-            let request = UNNotificationRequest(identifier: "reset-\(UUID().uuidString)", content: content, trigger: nil)
-            notificationCenter.add(request) { error in
-                guard error != nil else { return }
-                DispatchQueue.main.async {
-                    UserDefaults.standard.set("弹出通知未送达，公告已保留在窗口", forKey: ResetReminderPreferences.notificationStatusKey)
+            let body = ResetNotificationText.body(announcement: announcement, now: now, count: records.count)
+            sendNotification(title: title, body: body)
+        }
+    }
+
+    private func sendNotification(title: String, body: String, isTest: Bool = false) {
+        let token = isTest ? UUID().uuidString : nil
+        if let token { latestTestToken = token }
+        let request = ResetNotificationRequest.make(title: title, body: body, testToken: token)
+        notificationCenter.add(request) { [weak self] error in
+            guard error != nil || token != nil else { return }
+            Task { @MainActor in
+                guard let self, token == nil || self.latestTestToken == token else { return }
+                if error != nil {
+                    let status = isTest ? "测试通知提交失败" : "弹出通知未送达，公告已保留在窗口"
+                    UserDefaults.standard.set(status, forKey: ResetReminderPreferences.notificationStatusKey)
+                } else if let token {
+                    try? await Task.sleep(nanoseconds: 4_000_000_000)
+                    let delivered = await self.notificationCenter.deliveredNotifications()
+                    guard self.latestTestToken == token else { return }
+                    let confirmed = delivered.contains { ResetNotificationRequest.matchesTest($0.request, token: token) }
+                    UserDefaults.standard.set(
+                        confirmed ? "测试已送达系统通知中心" : "测试已提交，暂未在通知中心确认",
+                        forKey: ResetReminderPreferences.notificationStatusKey
+                    )
                 }
             }
         }
@@ -249,21 +345,13 @@ final class ResetExperienceCoordinator: NSObject, UNUserNotificationCenterDelega
             }
             return
         }
-        let content = UNMutableNotificationContent()
-        content.title = "【测试】额度提醒已连接"
-        content.body = "这是一条测试通知。公开接口出现新公告后，会在这里提醒你；此测试不会新增公告记录。"
-        content.sound = .default
-        try? await notificationCenter.add(UNNotificationRequest(
-            identifier: "reset-reminder-test", content: content,
-            trigger: UNTimeIntervalNotificationTrigger(timeInterval: 2, repeats: false)
-        ))
-        try? await Task.sleep(nanoseconds: 4_000_000_000)
-        let delivered = await notificationCenter.deliveredNotifications()
-        UserDefaults.standard.set(
-            delivered.contains(where: { $0.request.identifier == "reset-reminder-test" })
-                ? "测试已送达系统通知中心" : "测试已提交，暂未在通知中心确认",
-            forKey: ResetReminderPreferences.notificationStatusKey
-        )
+        // Only replace our own previous test cards. Leave real notices alone.
+        let oldTests = await notificationCenter.deliveredNotifications()
+            .map(\.request.identifier).filter(ResetNotificationRequest.isTestID)
+        if !oldTests.isEmpty { notificationCenter.removeDeliveredNotifications(withIdentifiers: oldTests) }
+        sendNotification(title: "【测试】额度提醒已连接",
+                         body: "收到这条通知，说明系统通知已送达。点击可查看重置动态。",
+                         isTest: true)
     }
 
     private func updateNotificationStatus() async {
@@ -327,7 +415,7 @@ struct ResetReminderSettingsView: View {
 
     var body: some View {
         Section("重置公告提醒") {
-            Text("免费公开接口 · 每 2 分钟检查 · 仅新公告和更新弹出提醒")
+            Text("每 2 分钟检查一次公告。唤醒或解锁后，离开期间的更新合并为一条提醒。")
                 .font(.caption).foregroundStyle(.secondary)
             HStack {
                 Button("查看倒计时") { NotificationCenter.default.post(name: ResetReminderPreferences.showSummaryAction, object: nil) }
